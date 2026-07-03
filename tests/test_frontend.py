@@ -1,17 +1,8 @@
-from fastapi.testclient import TestClient
-
-from mail.app import create_app
+from tests.helpers import build_test_app
 
 
 def test_frontend_page_is_served(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path)
 
     response = client.get("/")
 

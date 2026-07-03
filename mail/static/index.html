@@ -1611,9 +1611,12 @@
 
     <script>
       // ================== State ==================
+      // NOTE: the access token lives only in memory for this session. The
+      // refresh token is stored exclusively in an httpOnly cookie set by the
+      // backend and is never readable by JavaScript, so it does not appear
+      // here. On page (re)load we obtain a fresh access token via the cookie.
       const state = {
-        accessToken: localStorage.getItem("xgd-mail.accessToken") || "",
-        refreshToken: localStorage.getItem("xgd-mail.refreshToken") || "",
+        accessToken: "",
         user: null,
         mailboxes: [],
         messages: [],
@@ -1630,12 +1633,15 @@
       };
 
       const LS_KEYS = {
-        accessToken: "xgd-mail.accessToken",
-        refreshToken: "xgd-mail.refreshToken",
         selectedMailboxId: "xgd-mail.selectedMailboxId",
         view: "xgd-mail.view",
         folder: "xgd-mail.folder",
       };
+
+      // CSRF header sent on cookie-authenticated requests (e.g. token refresh)
+      // to defend against CSRF. The server requires it whenever the refresh
+      // token is taken from the cookie.
+      const CSRF_HEADER = { "X-CSRF-Protection": "1" };
 
       // ================== Providers ==================
       const PROVIDERS = {
@@ -1765,17 +1771,16 @@
       }
 
       async function refreshAccessToken() {
-        if (!state.refreshToken) return false;
+        // The refresh token is delivered via an httpOnly cookie by the backend
+        // and is not accessible to JavaScript. The browser attaches it
+        // automatically; we must send the CSRF header so the server accepts
+        // the cookie-authenticated request.
         try {
           const data = await api("/auth/refresh", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ refresh_token: state.refreshToken }),
+            headers: { ...CSRF_HEADER },
           });
           state.accessToken = data.access_token;
-          state.refreshToken = data.refresh_token;
-          localStorage.setItem(LS_KEYS.accessToken, state.accessToken);
-          localStorage.setItem(LS_KEYS.refreshToken, state.refreshToken);
           return true;
         } catch {
           clearAuth();
@@ -1790,7 +1795,17 @@
           if (isAuthError(error)) {
             const refreshed = await refreshAccessToken();
             if (refreshed) {
-              return await api(path, options);
+              // Rebuild headers on retry: the original `options.headers.Authorization`
+              // still holds the expired token captured at the call site, so it must
+              // be replaced with the freshly rotated access token.
+              const retryOptions = {
+                ...options,
+                headers: {
+                  ...(options.headers || {}),
+                  Authorization: `Bearer ${state.accessToken}`,
+                },
+              };
+              return await api(path, retryOptions);
             }
             showAuthPage();
             throw error;
@@ -1800,15 +1815,26 @@
       }
 
       function clearAuth() {
+        // Clears the in-memory session only. The httpOnly refresh cookie is
+        // revoked/cleared server-side by logout(); when called after a failed
+        // refresh the cookie is already invalid.
         state.accessToken = "";
-        state.refreshToken = "";
         state.user = null;
         state.mailboxes = [];
         state.messages = [];
         state.selectedMailboxId = null;
-        localStorage.removeItem(LS_KEYS.accessToken);
-        localStorage.removeItem(LS_KEYS.refreshToken);
         localStorage.removeItem(LS_KEYS.selectedMailboxId);
+      }
+
+      async function logout() {
+        // Ask the server to revoke refresh tokens and clear the httpOnly
+        // cookie, then drop the local session.
+        try {
+          await apiWithAuth("/auth/logout", { method: "POST" });
+        } catch {
+          /* best effort — proceed to clear local state regardless */
+        }
+        clearAuth();
       }
 
       // ================== Toast ==================
@@ -1902,9 +1928,9 @@
             body: form,
           });
           state.accessToken = data.access_token;
-          state.refreshToken = data.refresh_token;
-          localStorage.setItem(LS_KEYS.accessToken, state.accessToken);
-          localStorage.setItem(LS_KEYS.refreshToken, state.refreshToken);
+          // The refresh token is set as an httpOnly cookie by the server and
+          // is intentionally NOT stored client-side (data.refresh_token exists
+          // for non-browser API clients only).
           await bootstrap();
           showApp();
           toast("登录成功", "ok");
@@ -1926,8 +1952,8 @@
 
       $("authForm").addEventListener("submit", submitAuth);
 
-      $("logoutBtn").addEventListener("click", () => {
-        clearAuth();
+      $("logoutBtn").addEventListener("click", async () => {
+        await logout();
         showAuthPage();
         toast("已退出登录", "ok");
       });
@@ -2246,7 +2272,12 @@
 
         const bodyContent = $("detailBodyContent");
         if (state.detailBodyMode === "html" && message.html_body) {
-          const iframe = el("iframe", { sandbox: "allow-same-origin" });
+          // Render untrusted email HTML fully sandboxed. We do NOT use
+          // "allow-same-origin" (which can let email content reach the parent
+          // page's origin) nor "allow-scripts". An empty sandbox token renders
+          // the content with no privileges, which is the safe default for
+          // untrusted email since the backend performs no HTML sanitisation.
+          const iframe = el("iframe", { sandbox: "" });
           bodyContent.innerHTML = "";
           bodyContent.className = "message-body-html";
           bodyContent.appendChild(iframe);
@@ -2392,14 +2423,16 @@ blockquote{border-left:3px solid #e2e8f0;margin:0;padding-left:12px;color:#64748
           if (mailbox) $("composeMailbox").value = mailbox.id;
 
           if (mode === "reply") {
-            $("composeSubject").value = original.subject.startsWith("Re:") ? original.subject : `Re: ${original.subject}`;
+            const subject = original.subject || "（无主题）";
+            $("composeSubject").value = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
             state.composeRecipients.to = [original.sender];
-            const quoted = `\n\n---------- 原始邮件 ----------\n发件人：${original.sender}\n时间：${new Date(original.created_at).toLocaleString("zh-CN")}\n主题：${original.subject}\n\n${original.text_body || original.html_body || ""}`;
+            const quoted = `\n\n---------- 原始邮件 ----------\n发件人：${original.sender}\n时间：${new Date(original.created_at).toLocaleString("zh-CN")}\n主题：${subject}\n\n${original.text_body || original.html_body || ""}`;
             $("composeBody").value = quoted;
           } else {
-            $("composeSubject").value = original.subject.startsWith("Fwd:") ? original.subject : `Fwd: ${original.subject}`;
+            const subject = original.subject || "（无主题）";
+            $("composeSubject").value = subject.startsWith("Fwd:") ? subject : `Fwd: ${subject}`;
             state.composeRecipients.to = [];
-            const quoted = `\n\n---------- 转发邮件 ----------\n发件人：${original.sender}\n收件人：${(original.to || []).join(", ")}\n时间：${new Date(original.created_at).toLocaleString("zh-CN")}\n主题：${original.subject}\n\n${original.text_body || original.html_body || ""}`;
+            const quoted = `\n\n---------- 转发邮件 ----------\n发件人：${original.sender}\n收件人：${(original.to || []).join(", ")}\n时间：${new Date(original.created_at).toLocaleString("zh-CN")}\n主题：${subject}\n\n${original.text_body || original.html_body || ""}`;
             $("composeBody").value = quoted;
           }
           renderRecipientChips("to");
@@ -2894,17 +2927,24 @@ blockquote{border-left:3px solid #e2e8f0;margin:0;padding-left:12px;color:#64748
       }
 
       // ================== Init ==================
-      if (state.accessToken) {
-        showApp();
-        bootstrap().then(() => {
-          switchView(state.view);
-        }).catch((error) => {
-          console.error(error);
-          toast("初始化失败", "err", "请重新登录");
-        });
-      } else {
-        showAuthPage();
-      }
+      // On (re)load there is no in-memory access token. If a valid refresh
+      // cookie exists, exchange it for a fresh access token and restore the
+      // session; otherwise show the login page.
+      (async () => {
+        const restored = await refreshAccessToken();
+        if (restored) {
+          showApp();
+          try {
+            await bootstrap();
+            switchView(state.view);
+          } catch (error) {
+            console.error(error);
+            toast("初始化失败", "err", "请重新登录");
+          }
+        } else {
+          showAuthPage();
+        }
+      })();
 
       // Close mobile sidebar when clicking outside
       document.addEventListener("click", (event) => {

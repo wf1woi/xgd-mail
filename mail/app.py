@@ -10,15 +10,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import jwt
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from mail.config import Settings, build_settings
-from mail.credentials import CredentialCipher
+from mail.credentials import CredentialCipher, CredentialDecryptionError
 from mail.database import Base, build_engine, build_session_factory, get_session
 from mail.mail_transport import ImapSynchronizer, OutboundEmail, SmtpSender
 from mail.models import Attachment, MailboxAccount, Message, RefreshToken, User
@@ -56,6 +56,21 @@ IMAP_AUTHENTICATION_FAILED_DETAIL = (
     "app password. Check that IMAP access is enabled and use the provider's app password "
     "or authorization code."
 )
+
+# Maximum allowed attachment size (25 MiB). Enforced before reading the upload
+# into memory to prevent unbounded memory consumption / denial of service.
+MAX_ATTACHMENT_SIZE = 25 * 1024 * 1024
+
+# Name of the httpOnly cookie that carries the refresh token. Scoped to /auth
+# so it is only sent on auth endpoints (token refresh), limiting exposure.
+REFRESH_TOKEN_COOKIE_NAME = "refresh_token"
+
+# Custom header that browser clients must send on cookie-authenticated requests
+# (e.g. /auth/refresh) to prove the request is intentional, defending against
+# CSRF. A cross-origin attacker cannot set custom headers, so even though the
+# refresh cookie is sent automatically, the request is rejected without this.
+CSRF_HEADER_NAME = "X-CSRF-Protection"
+CSRF_HEADER_VALUE = "1"
 
 
 def configure_logging() -> None:
@@ -113,6 +128,46 @@ class AuthenticatedPrincipal:
     scopes: set[str]
 
 
+def _is_secure_request(request: Request) -> bool:
+    """Best-effort detection of whether the inbound request was HTTPS.
+
+    Used to decide whether the Secure flag should be set on the refresh-token
+    cookie. We honor the X-Forwarded-Proto header (set by reverse proxies) and
+    fall back to the request's own scheme.
+    """
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded_proto:
+        return forwarded_proto == "https"
+    return request.url.scheme == "https"
+
+
+def _set_refresh_token_cookie(
+    response: Response, refresh_token: str, settings: Settings, request: Request
+) -> None:
+    """Set the refresh token as an httpOnly, SameSite=Strict cookie.
+
+    The cookie is httpOnly (not readable by JS) and scoped to /auth so it is
+    only transmitted on auth endpoints. The Secure flag is set when the request
+    arrived over (proxied) HTTPS; in plain-HTTP development the flag is omitted
+    so the browser still stores the cookie.
+    """
+    secure = _is_secure_request(request)
+    response.set_cookie(
+        REFRESH_TOKEN_COOKIE_NAME,
+        refresh_token,
+        # Cookie max-age is in seconds; refresh_token_days is in days.
+        max_age=settings.refresh_token_days * 24 * 60 * 60,
+        path="/auth",
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+    )
+
+
+def _clear_refresh_token_cookie(response: Response) -> None:
+    response.delete_cookie(REFRESH_TOKEN_COOKIE_NAME, path="/auth")
+
+
 def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
     configure_logging()
     dependency_overrides = settings_overrides or {}
@@ -129,6 +184,24 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
     app.state.imap_synchronizer = dependency_overrides.get("imap_synchronizer") or ImapSynchronizer()
     settings.attachment_storage_path.mkdir(parents=True, exist_ok=True)
     logger.info("Application initialized")
+
+    @app.exception_handler(CredentialDecryptionError)
+    async def handle_credential_decryption_error(
+        _request: Request, exc: CredentialDecryptionError
+    ):
+        # A stored mailbox password that cannot be decrypted indicates a
+        # corrupted row or a rotated/changed app_secret_key. Log the detail
+        # server-side and return a generic message to the client.
+        logger.exception("Credential decryption failed: %s", exc)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": (
+                    "Stored mailbox credentials could not be decrypted. "
+                    "Contact an administrator."
+                )
+            },
+        )
 
     @app.get("/", include_in_schema=False)
     def frontend() -> FileResponse:
@@ -195,6 +268,8 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
     def create_token(
         form: OAuth2PasswordRequestForm = Depends(),
         session: Session = Depends(session_dependency),
+        response: Response = None,
+        request: Request = None,
     ) -> TokenResponse:
         logger.info("Login attempt email=%s", form.username)
         user = find_user_by_email(session, form.username)
@@ -217,6 +292,11 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
 
         access_token = create_access_token(user, settings, requested_scopes)
         refresh_token = issue_refresh_token(user, session, settings)
+        session.commit()
+        # Issue the refresh token as an httpOnly cookie so it cannot be read by
+        # client-side JavaScript (XSS-hardened). It is ALSO returned in the JSON
+        # body for non-browser API clients; browser clients rely on the cookie.
+        _set_refresh_token_cookie(response, refresh_token, settings, request)
         logger.info("User logged in id=%d email=%s", user.id, user.email)
         return TokenResponse(
             access_token=access_token,
@@ -226,12 +306,32 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
 
     @app.post("/auth/refresh", response_model=TokenResponse)
     def refresh_token(
-        payload: RefreshTokenRequest,
+        request: Request,
+        response: Response = None,
+        payload: RefreshTokenRequest | None = None,
         session: Session = Depends(session_dependency),
     ) -> TokenResponse:
         logger.info("Token refresh attempt")
+        # CSRF defence for cookie-authenticated requests: a browser sends the
+        # refresh cookie automatically on any cross-site form POST, so when the
+        # token is taken from the cookie we require a custom header that a
+        # cross-origin attacker cannot set. Clients that pass the token in the
+        # JSON body authenticate by possessing the secret token itself and need
+        # no CSRF check.
+        body_token = payload.refresh_token if payload else None
+        cookie_token = request.cookies.get(REFRESH_TOKEN_COOKIE_NAME)
+        # Prefer an explicit body token over the cookie: it identifies a
+        # non-browser (token-carrying) client.
+        refresh_token_value = body_token or cookie_token
+        if refresh_token_value is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+        used_cookie = cookie_token is not None and body_token is None
+        if used_cookie and request.headers.get(CSRF_HEADER_NAME) != CSRF_HEADER_VALUE:
+            logger.warning("Token refresh failed: missing CSRF header")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing CSRF protection header")
+
         token_record = session.scalar(
-            select(RefreshToken).where(RefreshToken.token_hash == hash_token(payload.refresh_token))
+            select(RefreshToken).where(RefreshToken.token_hash == hash_token(refresh_token_value))
         )
         if token_record is None:
             logger.warning("Token refresh failed: invalid token")
@@ -250,15 +350,52 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
         access_token = create_access_token(user, settings, DEFAULT_SCOPES)
-        session.delete(token_record)
-        session.commit()
+        # Rotate atomically: a conditional delete (matched on the token hash)
+        # ensures that if two concurrent requests present the same valid token,
+        # only the first gets rowcount > 0 and can issue a replacement. The
+        # delete of the old token and the insert of the new one are committed
+        # together as a single transaction (issue_refresh_token flushes, not
+        # commits), so a crash between them can no longer leave the user with
+        # no refresh token at all.
+        deletion = session.execute(
+            delete(RefreshToken).where(RefreshToken.id == token_record.id)
+        )
+        if deletion.rowcount == 0:
+            logger.warning("Token refresh failed: token already used user_id=%d", user.id)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token already used or invalid",
+            )
         new_refresh_token = issue_refresh_token(user, session, settings)
+        session.commit()
+        # Rotate the cookie too (the old refresh token is now invalid server-side).
+        _set_refresh_token_cookie(response, new_refresh_token, settings, request)
         logger.info("Token refreshed user_id=%d", user.id)
         return TokenResponse(
             access_token=access_token,
             refresh_token=new_refresh_token,
             scope=" ".join(DEFAULT_SCOPES),
         )
+
+    @app.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
+    def logout(
+        request: Request,
+        response: Response = None,
+        user: User = Depends(current_user),
+        session: Session = Depends(session_dependency),
+    ) -> None:
+        """Revoke the user's refresh tokens and clear the refresh cookie.
+
+        The access token is stateless (JWT) and cannot be revoked server-side,
+        so callers should also discard it client-side; it expires quickly by
+        design.
+        """
+        deleted = session.execute(
+            delete(RefreshToken).where(RefreshToken.user_id == user.id)
+        ).rowcount
+        session.commit()
+        _clear_refresh_token_cookie(response)
+        logger.info("User logged out id=%d revoked_refresh_tokens=%d", user.id, deleted)
 
     @app.get("/auth/me", response_model=UserRead)
     def read_current_user(user: User = Depends(current_user)) -> User:
@@ -365,6 +502,20 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
     ) -> None:
         logger.info("Deleting mailbox account id=%d user_id=%d", mailbox_id, user.id)
         mailbox = read_owned_mailbox(mailbox_id, user, session)
+        # Collect the physical attachment files belonging to this mailbox's
+        # messages BEFORE the bulk delete(Message) below. The bulk delete bypasses
+        # ORM cascades, so without this the files would be orphaned on disk
+        # indefinitely (the DB-side FK ondelete=CASCADE removes the Attachment
+        # rows but not the files). Collect first because after the delete the
+        # storage_path values are gone.
+        attachment_paths = session.scalars(
+            select(Attachment.storage_path).join(
+                Message, Attachment.message_id == Message.id
+            ).where(
+                Message.user_id == user.id,
+                Message.mailbox_account_id == mailbox.id,
+            )
+        ).all()
         deleted_messages = session.execute(
             delete(Message).where(
                 Message.user_id == user.id,
@@ -373,6 +524,13 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
         ).rowcount
         session.delete(mailbox)
         session.commit()
+        # Best-effort cleanup of the now-orphaned attachment files. Errors are
+        # logged but do not fail the request, since the DB rows are already gone.
+        for storage_path in attachment_paths:
+            try:
+                Path(storage_path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Failed to remove attachment file path=%s", storage_path)
         logger.info(
             "Mailbox account deleted id=%d user_id=%d email=%s deleted_messages=%d",
             mailbox_id,
@@ -519,14 +677,23 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
         message.text_body = inbound.text_body
         message.html_body = inbound.html_body
         message.created_at = _parse_inbound_date(inbound.date)
-        for attachment in list(message.attachments):
+        # Snapshot the old attachments (files + rows) so we can remove them
+        # only AFTER the new attachments have been written and committed.
+        old_attachments = list(message.attachments)
+        # Persist the new attachment files + rows first. _save_attachments
+        # commits, so if it raises midway the old attachments are still intact
+        # (the message keeps its existing attachments rather than ending up
+        # with none). The trade-off is a brief window where both old and new
+        # attachments coexist, which is recoverable, unlike losing them all.
+        _save_attachments(message, inbound, user, session, settings)
+        for attachment in old_attachments:
+            session.delete(attachment)
+        session.commit()
+        for attachment in old_attachments:
             try:
                 Path(attachment.storage_path).unlink(missing_ok=True)
             except OSError:
-                pass
-            session.delete(attachment)
-        session.commit()
-        _save_attachments(message, inbound, user, session, settings)
+                logger.warning("Failed to remove old attachment file path=%s", attachment.storage_path)
 
     @app.post("/mailboxes/{mailbox_id}/sync", response_model=SyncResponse)
     def synchronise_mailbox_account(
@@ -563,7 +730,7 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=(
                     "IMAP synchronisation failed. Check the mailbox IMAP host, port, TLS setting, "
-                    f"username, and app password. Cause: {exc}"
+                    "username, and app password."
                 ),
             ) from exc
 
@@ -725,23 +892,23 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
             logger.error("SMTP recipient refused user_id=%d mailbox_id=%d error=%s", user.id, mailbox.id, exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Recipient address rejected: {exc}",
+                detail="Recipient address rejected by the SMTP server.",
             ) from exc
         except smtplib.SMTPSenderRefused as exc:
             logger.error("SMTP sender refused user_id=%d mailbox_id=%d error=%s", user.id, mailbox.id, exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Sender address refused: {exc}",
+                detail="Sender address refused by the SMTP server.",
             ) from exc
         except smtplib.SMTPException as exc:
             logger.exception("SMTP send failed user_id=%d mailbox_id=%d", user.id, mailbox.id)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"SMTP send failed: {exc}",
+                detail="SMTP send failed. See server logs for details.",
             ) from exc
         except Exception as exc:
             logger.exception("SMTP send failed user_id=%d mailbox_id=%d", user.id, mailbox.id)
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"SMTP send failed: {exc}") from exc
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="SMTP send failed. See server logs for details.") from exc
 
         message = Message(
             user_id=user.id,
@@ -841,7 +1008,21 @@ def create_app(settings_overrides: dict[str, object] | None = None) -> FastAPI:
             "Uploading attachment message_id=%d user_id=%d filename=%s", message_id, user.id, file.filename
         )
         message = read_owned_message(message_id, user, session)
-        content = file.file.read()
+        # Read at most MAX_ATTACHMENT_SIZE + 1 bytes so we can detect oversized
+        # uploads without loading an arbitrary amount of data into memory.
+        content = file.file.read(MAX_ATTACHMENT_SIZE + 1)
+        if len(content) > MAX_ATTACHMENT_SIZE:
+            logger.warning(
+                "Attachment too large message_id=%d user_id=%d filename=%s size=%d",
+                message_id,
+                user.id,
+                file.filename,
+                len(content),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Attachment exceeds the maximum allowed size of {MAX_ATTACHMENT_SIZE} bytes.",
+            )
         message_dir = settings.attachment_storage_path / str(user.id) / str(message.id)
         message_dir.mkdir(parents=True, exist_ok=True)
         storage_name = f"{uuid4().hex}-{Path(file.filename or 'attachment').name}"

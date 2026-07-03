@@ -1,27 +1,29 @@
 import smtplib
-from fastapi.testclient import TestClient
 
-from tests.helpers import register_and_login
-from mail.app import create_app
+from tests.helpers import build_test_app, create_mailbox, register_and_login
 
 
 class FakeSmtpSender:
+    """Test double for the SMTP sender.
+
+    Tracks `test_connection` invocations and silently accepts `send`. This is
+    the single definition used by every test in this module (an earlier
+    minimal stub with only `send` was removed to avoid shadowing confusion).
+    """
+
+    def __init__(self) -> None:
+        self.tested = []
+
     def send(self, message):
         pass
 
+    def test_connection(self, host, port, use_tls, username, password, timeout=8):
+        self.tested.append((host, port, use_tls, username, password))
+
 
 def test_user_can_create_and_list_mailbox_accounts_without_exposing_credentials(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": FakeSmtpSender(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=FakeSmtpSender())
     token = register_and_login(client)
-
     create_response = client.post(
         "/mailboxes",
         headers={"Authorization": f"Bearer {token}"},
@@ -53,14 +55,7 @@ def test_user_can_create_and_list_mailbox_accounts_without_exposing_credentials(
 
 
 def test_duplicate_mailbox_account_returns_clear_conflict(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path)
     token = register_and_login(client)
     payload = {
         "display_name": "Alice Work",
@@ -84,14 +79,7 @@ def test_duplicate_mailbox_account_returns_clear_conflict(tmp_path):
 
 
 def test_non_ascii_mailbox_credentials_can_be_saved_at_creation(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path)
     token = register_and_login(client)
 
     response = client.post(
@@ -116,14 +104,7 @@ def test_non_ascii_mailbox_credentials_can_be_saved_at_creation(tmp_path):
 
 
 def test_non_ascii_mailbox_credentials_can_be_saved_at_update(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path)
     token = register_and_login(client)
     mailbox = client.post(
         "/mailboxes",
@@ -152,15 +133,7 @@ def test_non_ascii_mailbox_credentials_can_be_saved_at_update(tmp_path):
 
 
 def test_user_can_update_and_delete_mailbox_account(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": FakeSmtpSender(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=FakeSmtpSender())
     token = register_and_login(client)
     mailbox = client.post(
         "/mailboxes",
@@ -199,15 +172,7 @@ def test_user_can_update_and_delete_mailbox_account(tmp_path):
 
 
 def test_deleting_mailbox_account_removes_its_messages_from_local_view(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": FakeSmtpSender(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=FakeSmtpSender())
     token = register_and_login(client)
     mailbox = client.post(
         "/mailboxes",
@@ -249,17 +214,6 @@ def test_deleting_mailbox_account_removes_its_messages_from_local_view(tmp_path)
     assert messages_response.json() == []
 
 
-class FakeSmtpSender:
-    def __init__(self) -> None:
-        self.tested = []
-
-    def send(self, message):
-        pass
-
-    def test_connection(self, host, port, use_tls, username, password, timeout=8):
-        self.tested.append((host, port, use_tls, username, password))
-
-
 class FakeImapSynchronizer:
     def __init__(self) -> None:
         self.tested = []
@@ -290,16 +244,9 @@ class AuthenticationFailingSmtpSender:
 def test_user_can_test_mailbox_credentials_before_saving(tmp_path):
     imap_synchronizer = FakeImapSynchronizer()
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": imap_synchronizer,
-            "smtp_sender": smtp_sender,
-        }
+    client = build_test_app(
+        tmp_path, imap_synchronizer=imap_synchronizer, smtp_sender=smtp_sender
     )
-    client = TestClient(app)
     token = register_and_login(client)
 
     response = client.post(
@@ -335,16 +282,11 @@ def test_user_can_test_mailbox_credentials_before_saving(tmp_path):
 
 
 def test_mailbox_test_returns_clear_authentication_error(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": AuthenticationFailingImapSynchronizer(),
-            "smtp_sender": FakeSmtpSender(),
-        }
+    client = build_test_app(
+        tmp_path,
+        imap_synchronizer=AuthenticationFailingImapSynchronizer(),
+        smtp_sender=FakeSmtpSender(),
     )
-    client = TestClient(app)
     token = register_and_login(client)
 
     response = client.post(

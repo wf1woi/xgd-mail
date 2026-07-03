@@ -87,8 +87,10 @@ class SmtpSender:
     def test_connection(
         self, host: str, port: int, use_tls: bool, username: str, password: str, timeout: float = 8
     ) -> None:
-        with _smtp_client(host, port, use_tls) as smtp:
-            smtp.timeout = timeout
+        # Pass the timeout into _smtp_client so the initial TCP connect + TLS
+        # handshake is also bounded (setting smtp.timeout afterwards only
+        # affects subsequent socket operations, not the connection itself).
+        with _smtp_client(host, port, use_tls, timeout=timeout) as smtp:
             _smtp_login(smtp, username, password)
 
 
@@ -107,7 +109,15 @@ class ImapSynchronizer:
                 content_type = part.get_content_type()
                 content_disposition = part.get_content_disposition() or ""
                 filename = part.get_filename()
-                content_id = (part.get("Content-ID") or "").strip("<>")
+                # Strip only a single enclosing pair of angle brackets from the
+                # Content-ID (e.g. "<image1>" -> "image1"). Using str.strip("<>")
+                # would also remove extra leading/trailing brackets, corrupting
+                # Content-IDs such as "<<weird-id>>" -> "weird-id".
+                raw_content_id = (part.get("Content-ID") or "").strip()
+                if raw_content_id.startswith("<") and raw_content_id.endswith(">"):
+                    content_id = raw_content_id[1:-1]
+                else:
+                    content_id = raw_content_id
                 payload = part.get_payload(decode=True) or b""
 
                 is_inline = (
@@ -199,6 +209,11 @@ class ImapSynchronizer:
             _imap_login(imap, mailbox.username, password)
 
     def delete_remote(self, mailbox, password: str, remote_message_id: str) -> None:
+        # remote_message_id is interpolated into an IMAP STORE command, so it
+        # must be a pure numeric sequence ID. Anything else indicates a
+        # corrupted/tampered value that could be an IMAP command injection.
+        if not remote_message_id.isdigit():
+            raise ValueError("Invalid remote_message_id: must be a numeric sequence ID")
         with _imap_client(mailbox.imap_host, mailbox.imap_port, mailbox.imap_tls) as imap:
             _imap_login(imap, mailbox.username, password)
             imap.select("INBOX")
@@ -206,12 +221,12 @@ class ImapSynchronizer:
             imap.expunge()
 
 
-def _smtp_client(host: str, port: int, use_tls: bool):
+def _smtp_client(host: str, port: int, use_tls: bool, timeout: float = 30):
     """Create an SMTP client, automatically choosing SSL or STARTTLS by port."""
     # Port 465 is the implicit TLS port; always use SSL regardless of the toggle.
     if port == 465:
-        return smtplib.SMTP_SSL(host, port, timeout=30)
-    smtp = smtplib.SMTP(host, port, timeout=30)
+        return smtplib.SMTP_SSL(host, port, timeout=timeout)
+    smtp = smtplib.SMTP(host, port, timeout=timeout)
     # Port 587 is the submission port and requires STARTTLS.
     if use_tls or port == 587:
         smtp.starttls()
@@ -254,5 +269,9 @@ def _smtp_login(smtp, username: str, password: str) -> None:
     payload = f"\0{username}\0{password}".encode("utf-8")
     response = b64encode(payload).decode("ascii")
     code, server_response = smtp.docmd("AUTH", f"PLAIN {response}")
-    if code not in (235, 503):
+    # 235 = successful authentication. We previously also tolerated 503
+    # ("bad command sequence" / "already authenticated"), but that masks
+    # genuine auth failures on a fresh AUTH attempt, so treat only 235 as
+    # success.
+    if code != 235:
         raise smtplib.SMTPAuthenticationError(code, server_response)

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 
 class UserCreate(BaseModel):
@@ -76,6 +76,14 @@ class MessageSend(BaseModel):
     subject: str = Field(min_length=1, max_length=500)
     text_body: str | None = None
     html_body: str | None = None
+
+    @model_validator(mode="after")
+    def require_at_least_one_body(self) -> "MessageSend":
+        # Without at least one body the outbound email would have no content
+        # (SmtpSender.send only calls email.set_content() for a provided body).
+        if not self.text_body and not self.html_body:
+            raise ValueError("At least one of text_body or html_body must be provided")
+        return self
 
 
 class MailboxTestResult(BaseModel):

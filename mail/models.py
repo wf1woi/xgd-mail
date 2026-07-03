@@ -26,6 +26,14 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    attachments: Mapped[list["Attachment"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
 
 class RefreshToken(Base):
@@ -59,6 +67,11 @@ class MailboxAccount(Base):
 
     user: Mapped[User] = relationship(back_populates="mailbox_accounts")
 
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="mailbox_account",
+        cascade="all, delete-orphan",
+    )
+
     __table_args__ = (
         UniqueConstraint("user_id", "email", name="uq_mailbox_accounts_user_email"),
     )
@@ -87,8 +100,8 @@ class Message(Base):
     is_deleted: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
-    user: Mapped[User] = relationship()
-    mailbox_account: Mapped[MailboxAccount] = relationship()
+    user: Mapped[User] = relationship(back_populates="messages")
+    mailbox_account: Mapped[MailboxAccount] = relationship(back_populates="messages")
     attachments: Mapped[list["Attachment"]] = relationship(
         back_populates="message",
         cascade="all, delete-orphan",
@@ -108,3 +121,4 @@ class Attachment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     message: Mapped[Message] = relationship(back_populates="attachments")
+    user: Mapped[User] = relationship(back_populates="attachments")

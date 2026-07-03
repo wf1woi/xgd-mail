@@ -1,7 +1,6 @@
-from fastapi.testclient import TestClient
+import smtplib
 
-from tests.helpers import register_and_login
-from mail.app import create_app
+from tests.helpers import build_test_app, create_mailbox, register_and_login
 from mail.database import get_session
 from mail.mail_transport import InboundEmail
 from mail.models import Message
@@ -76,37 +75,9 @@ class AuthenticationFailingImapSynchronizer:
         )
 
 
-def create_mailbox(client: TestClient, token: str) -> dict:
-    response = client.post(
-        "/mailboxes",
-        headers={"Authorization": f"Bearer {token}"},
-        json={
-            "display_name": "Alice Work",
-            "email": "alice@work.example",
-            "username": "alice@work.example",
-            "password": "mailbox-app-password",
-            "smtp_host": "smtp.work.example",
-            "smtp_port": 587,
-            "smtp_tls": True,
-            "imap_host": "imap.work.example",
-            "imap_port": 993,
-            "imap_tls": True,
-        },
-    )
-    return response.json()
-
-
 def test_user_can_send_message_and_read_it_from_local_message_list(tmp_path):
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": smtp_sender,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=smtp_sender)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -141,15 +112,7 @@ def test_user_can_send_message_and_read_it_from_local_message_list(tmp_path):
 
 def test_user_can_filter_messages_by_mailbox_account(tmp_path):
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": smtp_sender,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=smtp_sender)
     token = register_and_login(client)
     first_mailbox = create_mailbox(client, token)
     second_mailbox = client.post(
@@ -199,15 +162,7 @@ def test_user_can_filter_messages_by_mailbox_account(tmp_path):
 
 
 def test_user_can_synchronise_incoming_messages_without_duplicates(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": FakeImapSynchronizer(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=FakeImapSynchronizer())
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -237,15 +192,7 @@ def test_user_can_synchronise_incoming_messages_without_duplicates(tmp_path):
 
 def test_force_sync_updates_existing_messages(tmp_path):
     imap_synchronizer = ForceSyncImapSynchronizer()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": imap_synchronizer,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=imap_synchronizer)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -269,15 +216,7 @@ def test_force_sync_updates_existing_messages(tmp_path):
 
 def test_force_sync_with_recover_deleted_restores_deleted_messages(tmp_path):
     imap_synchronizer = ForceSyncImapSynchronizer()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": imap_synchronizer,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=imap_synchronizer)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -304,15 +243,7 @@ def test_force_sync_with_recover_deleted_restores_deleted_messages(tmp_path):
 
 
 def test_imap_synchronisation_failure_explains_connection_problem(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": FailingImapSynchronizer(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=FailingImapSynchronizer())
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -322,22 +253,16 @@ def test_imap_synchronisation_failure_explains_connection_problem(tmp_path):
     )
 
     assert response.status_code == 502
+    # The client-facing detail must not leak the underlying exception (which
+    # could expose server internals); the full cause is logged server-side.
     assert response.json()["detail"] == (
         "IMAP synchronisation failed. Check the mailbox IMAP host, port, TLS setting, "
-        "username, and app password. Cause: DNS lookup failed for imap.work.example"
+        "username, and app password."
     )
 
 
 def test_imap_authentication_failure_returns_clear_mailbox_credential_error(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": AuthenticationFailingImapSynchronizer(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=AuthenticationFailingImapSynchronizer())
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -355,15 +280,7 @@ def test_imap_authentication_failure_returns_clear_mailbox_credential_error(tmp_
 
 
 def test_user_can_locally_delete_message_without_remote_deletion(tmp_path):
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": FakeImapSynchronizer(),
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=FakeImapSynchronizer())
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
     client.post(f"/mailboxes/{mailbox['id']}/sync", headers={"Authorization": f"Bearer {token}"})
@@ -387,15 +304,7 @@ def test_user_can_locally_delete_message_without_remote_deletion(tmp_path):
 
 def test_user_can_request_remote_deletion_explicitly(tmp_path):
     imap_synchronizer = FakeImapSynchronizer()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": imap_synchronizer,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=imap_synchronizer)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
     client.post(f"/mailboxes/{mailbox['id']}/sync", headers={"Authorization": f"Bearer {token}"})
@@ -412,15 +321,7 @@ def test_user_can_request_remote_deletion_explicitly(tmp_path):
 
 def test_user_can_upload_and_download_message_attachment(tmp_path):
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": smtp_sender,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=smtp_sender)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
     message = client.post(
@@ -458,15 +359,7 @@ def test_user_can_upload_and_download_message_attachment(tmp_path):
 
 def test_user_can_see_attachment_metadata_when_reading_message(tmp_path):
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": smtp_sender,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=smtp_sender)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
     message = client.post(
@@ -496,15 +389,7 @@ def test_user_can_see_attachment_metadata_when_reading_message(tmp_path):
 
 def test_message_list_normalizes_recipients_with_display_names(tmp_path):
     smtp_sender = FakeSmtpSender()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "smtp_sender": smtp_sender,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, smtp_sender=smtp_sender)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
     message = client.post(
@@ -518,7 +403,7 @@ def test_message_list_normalizes_recipients_with_display_names(tmp_path):
         },
     ).json()
 
-    with next(get_session(app.state.session_factory)) as session:
+    with next(get_session(client.app.state.session_factory)) as session:
         db_message = session.get(Message, message["id"])
         db_message.to_recipients = ["跨境事业群 <kjsyq@xgd.com>", "Alice <alice@example.com>"]
         session.commit()
@@ -559,15 +444,7 @@ class InlineImageImapSynchronizer:
 
 def test_sync_replaces_inline_image_cids_with_data_uris(tmp_path):
     imap_synchronizer = InlineImageImapSynchronizer()
-    app = create_app(
-        {
-            "database_url": f"sqlite:///{tmp_path / 'test.db'}",
-            "app_secret_key": "test-secret-key-with-at-least-32-bytes",
-            "attachment_storage_dir": str(tmp_path / "attachments"),
-            "imap_synchronizer": imap_synchronizer,
-        }
-    )
-    client = TestClient(app)
+    client = build_test_app(tmp_path, imap_synchronizer=imap_synchronizer)
     token = register_and_login(client)
     mailbox = create_mailbox(client, token)
 
@@ -585,3 +462,73 @@ def test_sync_replaces_inline_image_cids_with_data_uris(tmp_path):
     assert len(messages[0]["attachments"]) == 1
     assert messages[0]["attachments"][0]["filename"] == "image1"
     assert messages[0]["attachments"][0]["content_type"] == "image/png"
+
+
+class AuthenticationFailingSmtpSender:
+    """SMTP double whose send() always fails authentication."""
+
+    def send(self, message):
+        raise smtplib.SMTPAuthenticationError(535, b"5.7.8 authentication credentials invalid")
+
+
+class RecipientsRefusedSmtpSender:
+    """SMTP double whose send() always reports the recipient as refused."""
+
+    def send(self, message):
+        raise smtplib.SMTPRecipientsRefused({"bob@example.com": (550, b"User unknown")})
+
+
+class GenericFailingSmtpSender:
+    """SMTP double whose send() raises a generic SMTPException."""
+
+    def send(self, message):
+        raise smtplib.SMTPException("connection refused during send")
+
+
+def _send_message(client, token, mailbox):
+    return client.post(
+        "/messages/send",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "mailbox_id": mailbox["id"],
+            "to": ["bob@example.com"],
+            "subject": "Quarterly update",
+            "text_body": "Hello from the mail service.",
+        },
+    )
+
+
+def test_send_returns_400_when_smtp_authentication_fails(tmp_path):
+    client = build_test_app(tmp_path, smtp_sender=AuthenticationFailingSmtpSender())
+    token = register_and_login(client)
+    mailbox = create_mailbox(client, token)
+
+    response = _send_message(client, token, mailbox)
+
+    assert response.status_code == 400
+    assert "SMTP authentication failed" in response.json()["detail"]
+    # A failed send must not leave a message behind in the local view.
+    list_response = client.get("/messages", headers={"Authorization": f"Bearer {token}"})
+    assert list_response.json() == []
+
+
+def test_send_returns_400_when_smtp_recipient_refused(tmp_path):
+    client = build_test_app(tmp_path, smtp_sender=RecipientsRefusedSmtpSender())
+    token = register_and_login(client)
+    mailbox = create_mailbox(client, token)
+
+    response = _send_message(client, token, mailbox)
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Recipient address rejected by the SMTP server."
+
+
+def test_send_returns_502_on_generic_smtp_failure(tmp_path):
+    client = build_test_app(tmp_path, smtp_sender=GenericFailingSmtpSender())
+    token = register_and_login(client)
+    mailbox = create_mailbox(client, token)
+
+    response = _send_message(client, token, mailbox)
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "SMTP send failed. See server logs for details."
